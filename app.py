@@ -139,6 +139,51 @@ def run_agent(agent_id: str, task: str) -> str:
 # ---------------------------------------------------------------------------
 # YouTube public data: Data API if key set, else RSS / yt-dlp fallback.
 # ---------------------------------------------------------------------------
+def normalize_youtube_url(raw: str) -> str | None:
+    """Canonical channel URL from any pasted shape, or None if hopeless.
+
+    Accepts https/http or no scheme, www/m/music hosts, @handle alone,
+    bare handle, /channel/UC..., /c/name, /user/name, trailing params
+    or slashes, uppercase hosts, and links embedded in share text.
+    Mirrors lib/youtube_link.dart in the app so both sides agree.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    embedded = re.search(
+        r"(?:https?://)?(?:www\.|m\.|music\.)?"
+        r"(?:youtube\.com|youtu\.be)/[^\s]+", text, re.I)
+    if embedded:
+        text = embedded.group(0)
+    else:
+        text = text.split()[0]
+    text = re.sub(r"[)\].,;!?]+$", "", text)
+    m = re.fullmatch(r"@([A-Za-z0-9._-]{3,30})", text)
+    if m:
+        return f"https://www.youtube.com/@{m.group(1)}"
+    if re.fullmatch(r"[A-Za-z0-9._-]{3,30}", text) \
+            and ".com" not in text.lower():
+        return f"https://www.youtube.com/@{text}"
+    url = text if re.match(r"https?://", text, re.I) else f"https://{text}"
+    parts = urllib.parse.urlparse(url)
+    host = (parts.hostname or "").lower()
+    if not (host == "youtube.com" or host.endswith(".youtube.com")
+            or host == "youtu.be" or host.endswith(".youtu.be")):
+        return None
+    segments = [urllib.parse.unquote(s)
+                for s in parts.path.split("/") if s]
+    if not segments:
+        return None
+    first = segments[0]
+    if first.startswith("@") and len(first) > 1:
+        return f"https://www.youtube.com/{first}"
+    if first in ("channel", "c", "user") and len(segments) >= 2:
+        return f"https://www.youtube.com/{first}/{segments[1]}"
+    if len(segments) == 1 and "." not in first:
+        return f"https://www.youtube.com/@{first}"
+    return f"https://www.youtube.com{parts.path}"
+
+
 def _get_json(url: str) -> dict:
     with urllib.request.urlopen(url, timeout=30) as resp:
         return json.loads(resp.read())
@@ -428,8 +473,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"ok": False, "error": "ভুল ডেটা পাঠানো হয়েছে"})
         try:
             if self.path.rstrip("/") == "/analyze":
-                url = (payload.get("youtube_channel_url") or "").strip()
-                if "youtube" not in url and "youtu.be" not in url:
+                url = normalize_youtube_url(
+                    payload.get("youtube_channel_url") or "")
+                if not url:
                     return self._send(400, {
                         "ok": False,
                         "error": "সঠিক YouTube চ্যানেলের লিংক দিন"})
