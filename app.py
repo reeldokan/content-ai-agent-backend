@@ -99,19 +99,19 @@ def gemini(system_prompt: str, user_text: str) -> str:
         except urllib.error.HTTPError as e:
             # 404 = model unavailable to this key; 429/5xx = that model is
             # rate-limited/overloaded. Either way try the next model.
-            if e.code in (404, 429, 500, 502, 503):
-                last_error = e
+            if e.code in (400, 403, 404, 429, 500, 502, 503):
+                last_error = f"{model} HTTP {e.code}: " + \
+                    e.read().decode("utf-8", "ignore")[:200]
                 continue
             raise
         except (TimeoutError, urllib.error.URLError) as e:
-            last_error = e
+            last_error = f"{model}: {e}"
             continue
         _active_model = model
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts).strip()
     raise RuntimeError(
-        "কোনো Gemini মডেলই এই চাবিতে চলল না (404): "
-        + ", ".join(candidates)) from last_error
+        "কোনো Gemini মডেলই চলল না — শেষ এরর: " + str(last_error))
 
 
 def run_agent(agent_id: str, task: str) -> str:
