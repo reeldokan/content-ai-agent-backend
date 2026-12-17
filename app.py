@@ -83,7 +83,7 @@ def gemini(system_prompt: str, user_text: str) -> str:
     global _active_model
     candidates = ([_active_model] if _active_model else []) + \
         [m for m in MODELS if m != _active_model]
-    last_error = None
+    errors = []
     for model in candidates:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -100,18 +100,18 @@ def gemini(system_prompt: str, user_text: str) -> str:
             # 404 = model unavailable to this key; 429/5xx = that model is
             # rate-limited/overloaded. Either way try the next model.
             if e.code in (400, 403, 404, 429, 500, 502, 503):
-                last_error = f"{model} HTTP {e.code}: " + \
-                    e.read().decode("utf-8", "ignore")[:200]
+                errors.append(f"{model} HTTP {e.code}: " +
+                              e.read().decode("utf-8", "ignore")[:160])
                 continue
             raise
         except (TimeoutError, urllib.error.URLError) as e:
-            last_error = f"{model}: {e}"
+            errors.append(f"{model}: {e}")
             continue
         _active_model = model
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts).strip()
     raise RuntimeError(
-        "কোনো Gemini মডেলই চলল না — শেষ এরর: " + str(last_error))
+        "কোনো Gemini মডেলই চলল না — " + " | ".join(errors))
 
 
 def run_agent(agent_id: str, task: str) -> str:
