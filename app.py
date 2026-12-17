@@ -11,6 +11,8 @@
 #   POST /sample   -> {analysis_report?, topic?} : Sample Man team builds
 #                     topic/script/title/tags/description/thumbnail prompt.
 #   POST /chat     -> {message, history?} : Sajib AI online chat (Gemini).
+#   POST /image    -> {prompt} : Sajib AI image generation (free Gemini
+#                     image model, Pollinations free fallback).
 #
 # Secrets come ONLY from environment variables:
 #   GEMINI_API_KEY   (free tier from Google AI Studio) — required for AI
@@ -463,6 +465,73 @@ def chat(payload: dict) -> dict:
         prompt)
     return {"ok": True, "reply": reply}
 
+
+def image(payload: dict) -> dict:
+    """Generate one image for Sajib AI. Returns base64 PNG/JPEG.
+
+    Primary: Gemini image model on the existing free-tier key.
+    Fallback: Pollinations free image API (no key). Bangla prompts are
+    first turned into a detailed English image prompt by Gemini text.
+    """
+    prompt = (payload.get("prompt") or "").strip()
+    if not prompt:
+        return {"ok": False, "error": "কী ছবি বানাব লিখুন"}
+    try:
+        en = gemini("Turn the user's request (any language) into one "
+                    "detailed English image-generation prompt. Cinematic, "
+                    "colourful, high quality, no text/watermark unless "
+                    "asked. Reply with the prompt only.", prompt[:1000])
+    except Exception:
+        en = prompt
+    errors = []
+    if GEMINI_KEY and not MOCK:
+        for model in ("gemini-2.5-flash-image",
+                      "gemini-3.1-flash-image-preview",
+                      "gemini-2.0-flash-preview-image-generation"):
+            body = json.dumps({
+                "contents": [{"parts": [{"text": en}]}],
+                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+            }).encode()
+            req = urllib.request.Request(
+                "https://generativelanguage.googleapis.com/v1beta/"
+                f"models/{model}:generateContent", data=body, headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": GEMINI_KEY})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = json.loads(resp.read())
+                for part in data["candidates"][0]["content"]["parts"]:
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if inline and inline.get("data"):
+                        return {"ok": True, "image_base64": inline["data"],
+                                "mime": inline.get("mimeType", "image/png"),
+                                "prompt_en": en, "model": model}
+                errors.append(f"{model}: no image part")
+            except Exception as e:
+                errors.append(f"{model}: {e}")
+    # Free no-key fallback.
+    import base64 as _b64
+    url = ("https://image.pollinations.ai/prompt/"
+           + urllib.parse.quote(en[:500])
+           + "?width=1024&height=1024&nologo=true&seed="
+           + str(int(time.time()) % 100000))
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "SajibAI/1.1"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw = resp.read()
+            if len(raw) > 5000:
+                return {"ok": True,
+                        "image_base64": _b64.b64encode(raw).decode(),
+                        "mime": "image/jpeg", "prompt_en": en,
+                        "model": "pollinations-free"}
+            errors.append("pollinations: tiny response")
+        except Exception as e:
+            errors.append(f"pollinations: {e}")
+            time.sleep(8)
+    return {"ok": False, "error": "ছবি বানানো যায়নি, আবার চেষ্টা করুন। "
+            + " | ".join(errors)[:300]}
+
 # ---------------------------------------------------------------------------
 # HTTP server (stdlib only)
 # ---------------------------------------------------------------------------
@@ -535,6 +604,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, analyze(url))
             if self.path.rstrip("/") == "/sample":
                 return self._send(200, sample(payload))
+            if self.path.rstrip("/") == "/image":
+                result = image(payload)
+                return self._send(200 if result.get("ok") else 502, result)
             if self.path.rstrip("/") == "/chat":
                 result = chat(payload)
                 return self._send(200 if result.get("ok") else 400, result)
