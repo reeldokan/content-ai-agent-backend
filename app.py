@@ -22,6 +22,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,7 +41,9 @@ MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 # agent calls in the same process skip the dead names.
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-latest",
                    "gemini-2.0-flash", "gemini-2.5-flash"]
-MODELS = list(dict.fromkeys([MODEL] + FALLBACK_MODELS))
+# Fallbacks first: a stale GEMINI_MODEL env (gemini-2.5-flash-lite) 404s
+# on new keys, so the known-good new-user model must be tried before it.
+MODELS = list(dict.fromkeys(FALLBACK_MODELS + [MODEL]))
 _active_model = None
 MOCK = os.environ.get("MOCK", "") == "1"
 
@@ -67,7 +70,14 @@ class NoKeyError(Exception):
 
 
 def gemini(system_prompt: str, user_text: str) -> str:
-    """One Gemini free-tier call. Returns plain text reply."""
+    """One Gemini call with model fallbacks. Returns plain text reply.
+
+    Model names differ per key/project age: older names 404 on new keys
+    ("no longer available to new users"), and the current model can
+    503 under high demand. So try each candidate model, retry the whole
+    list up to 3 rounds with a short pause, and remember whichever
+    model worked for the rest of this process.
+    """
     if MOCK:
         return f"[MOCK] {system_prompt[:40]}... -> নমুনা উত্তর: {user_text[:80]}"
     if not GEMINI_KEY:
@@ -84,32 +94,32 @@ def gemini(system_prompt: str, user_text: str) -> str:
     candidates = ([_active_model] if _active_model else []) + \
         [m for m in MODELS if m != _active_model]
     errors = []
-    for model in candidates:
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent"
-        )
-        req = urllib.request.Request(url, data=body, headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": GEMINI_KEY,
-        })
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            # 404 = model unavailable to this key; 429/5xx = that model is
-            # rate-limited/overloaded. Either way try the next model.
-            if e.code in (400, 403, 404, 429, 500, 502, 503):
-                errors.append(f"{model} HTTP {e.code}: " +
-                              e.read().decode("utf-8", "ignore")[:160])
+    for round_no in range(3):
+        for model in candidates:
+            url = ("https://generativelanguage.googleapis.com/v1beta/"
+                   f"models/{model}:generateContent")
+            req = urllib.request.Request(url, data=body, headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": GEMINI_KEY,
+            })
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 403, 404, 429, 500, 502, 503):
+                    errors.append(
+                        f"{model} HTTP {e.code}: "
+                        + e.read().decode("utf-8", "ignore")[:160])
+                    continue
+                raise
+            except (TimeoutError, urllib.error.URLError) as e:
+                errors.append(f"{model}: {e}")
                 continue
-            raise
-        except (TimeoutError, urllib.error.URLError) as e:
-            errors.append(f"{model}: {e}")
-            continue
-        _active_model = model
-        parts = data["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in parts).strip()
+            _active_model = model
+            parts = data["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts).strip()
+        if round_no < 2:
+            time.sleep(5 * (round_no + 1))
     raise RuntimeError(
         "কোনো Gemini মডেলই চলল না — " + " | ".join(errors))
 
