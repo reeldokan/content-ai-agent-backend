@@ -1,0 +1,403 @@
+# app.py — FREE backend for Sajib's Content AI Agent app.
+#
+# Pure Python standard library (no pip installs), so it runs free on
+# Render/Railway free tiers and on any small server.
+#
+# Endpoints:
+#   GET  /health   -> status, which keys are set (never the keys), model
+#   POST /analyze  -> {youtube_channel_url} : Director + 9 analysis agents
+#                     study the public channel, Quality agent reviews,
+#                     returns a structured Bangla report.
+#   POST /sample   -> {analysis_report?, topic?} : Sample Man team builds
+#                     topic/script/title/tags/description/thumbnail prompt.
+#
+# Secrets come ONLY from environment variables:
+#   GEMINI_API_KEY   (free tier from Google AI Studio) — required for AI
+#   YOUTUBE_API_KEY  (free quota) — optional; RSS/yt-dlp fallback is used
+#   GEMINI_MODEL     optional, default gemini-2.5-flash-lite (free tier)
+#   MOCK=1           canned replies for testing without any key
+#   PORT             set by the host
+
+import json
+import os
+import re
+import subprocess
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+AGENTS = {a["id"]: a for a in json.loads((HERE / "agents.json").read_text())}
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+YOUTUBE_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
+MOCK = os.environ.get("MOCK", "") == "1"
+
+ANALYSIS_TEAM = [
+    "ana_thumbnail", "ana_title", "ana_tag", "ana_description",
+    "ana_video_text", "ana_frame", "ana_subtitle", "ana_effect", "ana_music",
+]
+# Sample team steps: (agent id, what to produce, output key)
+SAMPLE_STEPS = [
+    ("topic_research", "১০টা টপিক আইডিয়া, সেরা ১টা বেছে কারণসহ", "topics"),
+    ("script_writer", "সেরা টপিকের পুরো স্ক্রিপ্ট, প্রথম ৩ সেকেন্ডে শক্ত হুকসহ", "script"),
+    ("title_agent", "৫টা টাইটেল অপশন, সেরাটা চিহ্নিত করে", "titles"),
+    ("thumbnail_creator", "থাম্বনেইলের বিস্তারিত প্রম্পট: ছবি, ৩-৪ শব্দের বড় বাংলা লেখা, রং", "thumbnail_prompt"),
+    ("tag_agent", "১২-১৫টা ট্যাগ, বাংলা + English", "tags"),
+    ("description_agent", "ডেসক্রিপশন: প্রথম ২ লাইনে হুক, প্রশ্ন CTA, ৩-৫ হ্যাশট্যাগ", "description"),
+    ("music_sfx", "ব্যাকগ্রাউন্ড মিউজিক ও SFX পরিকল্পনা, কোন সেকেন্ডে কী", "music_sfx"),
+    ("editor", "এডিট পরিকল্পনা: সিন অনুযায়ী কাট, সাবটাইটেল, ইফেক্ট", "edit_plan"),
+    ("video_creator", "ভিডিও তৈরির ধাপে ধাপে নির্দেশনা (দৃশ্য তালিকা)", "video_plan"),
+]
+
+
+class NoKeyError(Exception):
+    """Raised when GEMINI_API_KEY is missing; message is shown to Sajib."""
+
+
+def gemini(system_prompt: str, user_text: str) -> str:
+    """One Gemini free-tier call. Returns plain text reply."""
+    if MOCK:
+        return f"[MOCK] {system_prompt[:40]}... -> নমুনা উত্তর: {user_text[:80]}"
+    if not GEMINI_KEY:
+        raise NoKeyError(
+            "সার্ভারে GEMINI_API_KEY বসানো হয়নি। Google AI Studio থেকে ফ্রি "
+            "চাবি নিয়ে সার্ভারের Environment-এ GEMINI_API_KEY বসান।"
+        )
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{MODEL}:generateContent"
+    )
+    body = json.dumps({
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"parts": [{"text": user_text}]}],
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
+    }).encode()
+    req = urllib.request.Request(url, data=body, headers={
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_KEY,
+    })
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read())
+    parts = data["candidates"][0]["content"]["parts"]
+    return "".join(p.get("text", "") for p in parts).strip()
+
+
+def run_agent(agent_id: str, task: str) -> str:
+    """Runs one expert agent with its own system prompt from agents.json."""
+    agent = AGENTS[agent_id]
+    return gemini(
+        agent["system_prompt"]
+        + "\n\nReply in Bangla (বাংলা অক্ষর), short and structured with "
+          "bullet points. Never copy the reference channel's words; "
+          "learn the style only.",
+        task,
+    )
+
+
+# ---------------------------------------------------------------------------
+# YouTube public data: Data API if key set, else RSS / yt-dlp fallback.
+# ---------------------------------------------------------------------------
+def _get_json(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=30) as resp:
+        return json.loads(resp.read())
+
+
+def _channel_id_from_url(url: str) -> str:
+    """Finds UC... channel id from a URL, fetching the page if needed."""
+    m = re.search(r"(UC[0-9A-Za-z_-]{22})", url)
+    if m:
+        return m.group(1)
+    # Handle / custom URL: read the public page and look for channelId.
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        html = resp.read().decode("utf-8", "ignore")
+    m = (re.search(r'"externalId":"(UC[0-9A-Za-z_-]{22})"', html)
+         or re.search(r'"browseId":"(UC[0-9A-Za-z_-]{22})"', html)
+         or re.search(r'channel_id=(UC[0-9A-Za-z_-]{22})', html))
+    if not m:
+        raise ValueError("চ্যানেলের আইডি পাওয়া যায়নি — লিংকটা ঠিক আছে কি দেখুন")
+    return m.group(1)
+
+
+def fetch_channel(url: str) -> dict:
+    """Returns {channel, videos:[{title,url,published,views?}], source}."""
+    if YOUTUBE_KEY:
+        return _fetch_via_api(url)
+    return _fetch_via_rss(url)
+
+
+def _fetch_via_api(url: str) -> dict:
+    handle = re.search(r"youtube\.com/@([\w.-]+)", url)
+    if handle:
+        q = f"forHandle=@{handle.group(1)}"
+    else:
+        q = f"id={_channel_id_from_url(url)}"
+    data = _get_json(
+        "https://www.googleapis.com/youtube/v3/channels"
+        f"?part=snippet,statistics,contentDetails&{q}&key={YOUTUBE_KEY}")
+    items = data.get("items") or []
+    if not items:
+        raise ValueError("চ্যানেল পাওয়া যায়নি — লিংকটা ঠিক আছে কি দেখুন")
+    ch = items[0]
+    uploads = ch["contentDetails"]["relatedPlaylists"]["uploads"]
+    pl = _get_json(
+        "https://www.googleapis.com/youtube/v3/playlistItems"
+        f"?part=snippet&maxResults=15&playlistId={uploads}&key={YOUTUBE_KEY}")
+    videos = [{
+        "title": i["snippet"]["title"],
+        "url": "https://youtu.be/" + i["snippet"]["resourceId"]["videoId"],
+        "published": i["snippet"].get("publishedAt", ""),
+        "description": i["snippet"].get("description", "")[:300],
+    } for i in pl.get("items", [])]
+    return {
+        "source": "youtube-data-api",
+        "channel": {
+            "title": ch["snippet"]["title"],
+            "description": ch["snippet"].get("description", "")[:500],
+            "subscribers": ch["statistics"].get("subscriberCount", ""),
+            "video_count": ch["statistics"].get("videoCount", ""),
+            "url": url,
+        },
+        "videos": videos,
+    }
+
+
+def _fetch_via_page(url: str) -> dict:
+    """No-key fallback: scrape public /videos page titles (RSS can 503)."""
+    base = url.rstrip("/")
+    if "/videos" not in base and "/channel/" not in base:
+        base += "/videos"
+    req = urllib.request.Request(base, headers={
+        "User-Agent": "Mozilla/5.0", "Accept-Language": "bn"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        html = resp.read().decode("utf-8", "ignore")
+    titles = re.findall(
+        r'"lockupMetadataViewModel":\{"title":\{"content":"([^"]+)"', html)
+    ids = re.findall(r'"contentId":"([\w-]{11})"', html)
+    name = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+    videos = []
+    seen = set()
+    for vid, title in zip(ids, titles):
+        if vid in seen:
+            continue
+        seen.add(vid)
+        videos.append({"title": title, "url": f"https://youtu.be/{vid}",
+                       "published": "", "description": ""})
+        if len(videos) >= 15:
+            break
+    return {"source": "public-page-fallback",
+            "channel": {"title": name.group(1) if name else "", "url": url},
+            "videos": videos}
+
+
+def _fetch_via_rss(url: str) -> dict:
+    """No-key fallback: public RSS feed, then public page, then yt-dlp."""
+    try:
+        return _rss(url)
+    except Exception:
+        data = _fetch_via_page(url)
+        if data["videos"]:
+            return data
+        raise
+
+
+def _rss(url: str) -> dict:
+    channel_id = _channel_id_from_url(url)
+    feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    req = urllib.request.Request(feed_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        root = ET.fromstring(resp.read())
+    ns = {"a": "http://www.w3.org/2005/Atom",
+          "yt": "http://www.youtube.com/xml/schemas/2015",
+          "media": "http://search.yahoo.com/mrss/"}
+    title_el = root.find("a:title", ns)
+    videos = []
+    for entry in root.findall("a:entry", ns)[:15]:
+        vid = entry.findtext("yt:videoId", "", ns)
+        videos.append({
+            "title": entry.findtext("a:title", "", ns),
+            "url": f"https://youtu.be/{vid}",
+            "published": entry.findtext("a:published", "", ns),
+            "description": entry.findtext(
+                "media:group/media:description", "", ns)[:300],
+        })
+    if not videos:
+        videos = _fetch_via_ytdlp(url)
+    return {
+        "source": "rss-fallback",
+        "channel": {"title": title_el.text if title_el is not None else "",
+                    "url": url, "channel_id": channel_id},
+        "videos": videos,
+    }
+
+
+def _fetch_via_ytdlp(url: str) -> list:
+    """Last-resort fallback when yt-dlp happens to be installed."""
+    try:
+        out = subprocess.run(
+            ["yt-dlp", "--flat-playlist", "--playlist-end", "15",
+             "-J", url],
+            capture_output=True, text=True, timeout=90)
+        data = json.loads(out.stdout)
+        return [{"title": e.get("title", ""), "url": e.get("url", ""),
+                 "published": "", "description": ""}
+                for e in data.get("entries", [])]
+    except Exception:
+        return []
+
+
+def channel_brief(data: dict) -> str:
+    """Compact text brief handed to every analysis agent."""
+    lines = [f"চ্যানেল: {data['channel'].get('title','')} ({data['channel'].get('url','')})"]
+    if data["channel"].get("subscribers"):
+        lines.append(f"সাবস্ক্রাইবার: {data['channel']['subscribers']}, "
+                     f"ভিডিও: {data['channel'].get('video_count','')}")
+    if data["channel"].get("description"):
+        lines.append(f"চ্যানেল বর্ণনা: {data['channel']['description']}")
+    lines.append("\nসাম্প্রতিক ভিডিও:")
+    for i, v in enumerate(data["videos"], 1):
+        lines.append(f"{i}. {v['title']} | {v['published'][:10]} | {v['url']}")
+        if v.get("description"):
+            lines.append(f"   বর্ণনা: {v['description'][:160]}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Pipelines
+# ---------------------------------------------------------------------------
+def analyze(url: str) -> dict:
+    """Director assigns, 9 analysis agents report, Quality reviews."""
+    data = fetch_channel(url)
+    brief = channel_brief(data)
+    director_note = run_agent(
+        "director",
+        f"এই চ্যানেলের লিংক এসেছে। টিমকে কী কী দেখতে বলবেন, সংক্ষেপে লিখুন।\n\n{brief}")
+    reports = {}
+    for agent_id in ANALYSIS_TEAM:
+        agent = AGENTS[agent_id]
+        reports[agent_id] = {
+            "agent": agent["name_bn"],
+            "report": run_agent(
+                agent_id,
+                f"আপনার কাজ: {agent['role']}\n"
+                f"নিচের চ্যানেলের তথ্য থেকে শুধু আপনার বিষয়ে অ্যানালাইসিস করুন: "
+                f"কী কাজ করছে, প্যাটার্ন কী, আমরা নিজের চ্যানেলে কীভাবে "
+                f"একই স্টাইলে (কপি না করে) ব্যবহার করব।\n\n{brief}"),
+        }
+    joined = "\n\n".join(
+        f"## {r['agent']}\n{r['report']}" for r in reports.values())
+    quality = run_agent(
+        "quality",
+        "নিচের ৯টা অ্যানালাইসিস রিপোর্ট যাচাই করুন। প্রতিটিকে ১০-এ স্কোর "
+        "দিন, ভুল/দুর্বলতা ধরিয়ে দিন, শেষে OK নাকি ফেরত তা বলুন।\n\n" + joined)
+    summary = run_agent(
+        "director",
+        "কোয়ালিটি যাচাইসহ পুরো অ্যানালাইসিসের সারসংক্ষেপ সজীবের জন্য "
+        "সহজ বাংলায় লিখুন: এই চ্যানেলের স্টাইল কী, আমরা কী শিখলাম, "
+        "পরের ধাপ স্যাম্পল ভিডিওতে কী থাকবে।\n\n"
+        f"রিপোর্ট:\n{joined}\n\nকোয়ালিটি:\n{quality}")
+    return {
+        "ok": True,
+        "channel": data["channel"],
+        "videos": data["videos"],
+        "source": data["source"],
+        "director_note": director_note,
+        "reports": reports,
+        "quality_review": quality,
+        "summary_bn": summary,
+    }
+
+
+def sample(payload: dict) -> dict:
+    """Sample Man team builds a full sample package, Quality checks it."""
+    context = (payload.get("analysis_report") or "").strip()
+    topic = (payload.get("topic") or "").strip()
+    base = ("অ্যানালাইসিস রিপোর্ট অনুযায়ী একই স্টাইলে কিন্তু সম্পূর্ণ "
+            "নিজস্ব টপিক ও কথায় স্যাম্পল ভিডিও প্যাকেজ বানান।")
+    if topic:
+        base += f"\nসজীবের পছন্দের টপিক: {topic}"
+    if context:
+        base += f"\n\nঅ্যানালাইসিস:\n{context[:6000]}"
+    package = {}
+    done = ""
+    for agent_id, what, key in SAMPLE_STEPS:
+        package[key] = run_agent(
+            agent_id,
+            f"{base}\n\nআগের ধাপে যা তৈরি হয়েছে:\n{done[:4000]}\n\n"
+            f"এখন আপনার কাজ: {what}। শুধু আপনার অংশটাই লিখুন।")
+        done += f"\n\n[{key}]\n{package[key]}"
+    quality = run_agent(
+        "quality",
+        "স্যাম্পল প্যাকেজ যাচাই করুন: হুক, থাম্বনেইল, টাইটেল, ট্যাগ, "
+        "ডেসক্রিপশন — প্রতিটি ১০-এ স্কোর, ৮-এর নিচে হলে ভুল ধরিয়ে "
+        "দিন, শেষে OK/ফেরত বলুন।\n\n" + done[:8000])
+    return {"ok": True, "package": package, "quality_review": quality,
+            "sample_man_note": run_agent(
+                "sample_man",
+                "স্যাম্পল প্যাকেজ তৈরি। সজীবের জন্য ৩-৪ লাইনে বলুন "
+                "ভিডিওটা কেমন হবে।\n\n" + done[:4000])}
+
+
+# ---------------------------------------------------------------------------
+# HTTP server (stdlib only)
+# ---------------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code: int, obj: dict):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self._send(200, {"ok": True})
+
+    def do_GET(self):
+        if self.path.rstrip("/") in ("", "/health"):
+            self._send(200, {
+                "ok": True, "service": "content-agent-backend",
+                "model": MODEL, "mock": MOCK,
+                "gemini_key_set": bool(GEMINI_KEY),
+                "youtube_key_set": bool(YOUTUBE_KEY),
+                "agents": len(AGENTS),
+            })
+        else:
+            self._send(404, {"ok": False, "error": "পাওয়া যায়নি"})
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return self._send(400, {"ok": False, "error": "ভুল ডেটা পাঠানো হয়েছে"})
+        try:
+            if self.path.rstrip("/") == "/analyze":
+                url = (payload.get("youtube_channel_url") or "").strip()
+                if "youtube" not in url and "youtu.be" not in url:
+                    return self._send(400, {
+                        "ok": False,
+                        "error": "সঠিক YouTube চ্যানেলের লিংক দিন"})
+                return self._send(200, analyze(url))
+            if self.path.rstrip("/") == "/sample":
+                return self._send(200, sample(payload))
+            return self._send(404, {"ok": False, "error": "পাওয়া যায়নি"})
+        except NoKeyError as e:
+            return self._send(503, {"ok": False, "error": str(e)})
+        except Exception as e:  # graceful Bangla error, never a stack trace
+            return self._send(502, {
+                "ok": False,
+                "error": f"কাজটা হয়নি: {e}. আবার চেষ্টা করুন।"})
+
+    def log_message(self, *args):  # keep host logs clean
+        pass
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8000"))
+    print(f"content-agent-backend on :{port} model={MODEL} mock={MOCK}")
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
