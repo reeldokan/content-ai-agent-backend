@@ -741,8 +741,9 @@ def tts(payload: dict) -> dict:
         voice = "Kore"
     errors = []
     if GEMINI_KEY and not MOCK:
-        for model in ("gemini-2.5-flash-preview-tts",
-                      "gemini-2.5-pro-preview-tts"):
+        # One fast model only: trying two slow TTS models in series
+        # blew past the app timeout, so audio never arrived.
+        for model in ("gemini-2.5-flash-preview-tts",):
             body = json.dumps({
                 "contents": [{"parts": [{"text":
                     "Read aloud naturally, warm and clear: " + text}]}],
@@ -757,7 +758,7 @@ def tts(payload: dict) -> dict:
                     "Content-Type": "application/json",
                     "x-goog-api-key": GEMINI_KEY})
             try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
+                with urllib.request.urlopen(req, timeout=35) as resp:
                     data = json.loads(resp.read())
                 for part in data["candidates"][0]["content"]["parts"]:
                     inline = part.get("inlineData") or part.get("inline_data")
@@ -811,6 +812,9 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        # Explicit length: without it large base64 audio/image replies
+        # were truncated in transit (IncompleteRead in the app).
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
