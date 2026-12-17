@@ -10,6 +10,7 @@
 #                     returns a structured Bangla report.
 #   POST /sample   -> {analysis_report?, topic?} : Sample Man team builds
 #                     topic/script/title/tags/description/thumbnail prompt.
+#   POST /chat     -> {message, history?} : Sajib AI online chat (Gemini).
 #
 # Secrets come ONLY from environment variables:
 #   GEMINI_API_KEY   (free tier from Google AI Studio) — required for AI
@@ -436,6 +437,32 @@ def sample(payload: dict) -> dict:
                 "ভিডিওটা কেমন হবে।\n\n" + done[:4000])}
 
 
+
+def chat(payload: dict) -> dict:
+    """Sajib AI online chat: one Gemini reply in the user's language.
+
+    History is a short list of {role, text} turns from the phone; only the
+    last 12 turns are sent so a long chat cannot blow up the request.
+    """
+    message = (payload.get("message") or "").strip()
+    if not message:
+        return {"ok": False, "error": "বার্তা লিখুন"}
+    history = payload.get("history") or []
+    lines = []
+    for turn in history[-12:]:
+        if isinstance(turn, dict) and turn.get("text"):
+            who = "সজীব" if turn.get("role") == "user" else "Sajib AI"
+            lines.append(f"{who}: {str(turn['text'])[:2000]}")
+    context = "\n".join(lines)
+    prompt = (f"আগের কথোপকথন:\n{context}\n\n" if context else "") + \
+        f"সজীবের নতুন বার্তা: {message[:4000]}"
+    reply = gemini(
+        "তুমি Sajib AI, সজীবের নিজের AI সহকারী। ব্যবহারকারী যে ভাষায় "
+        "লিখবে সেই ভাষায় উত্তর দাও (বাংলা লিখলে বাংলা অক্ষরে)। সহজ, "
+        "বন্ধুসুলভ, কাজের উত্তর দাও; অযথা লম্বা করো না।",
+        prompt)
+    return {"ok": True, "reply": reply}
+
 # ---------------------------------------------------------------------------
 # HTTP server (stdlib only)
 # ---------------------------------------------------------------------------
@@ -482,6 +509,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, analyze(url))
             if self.path.rstrip("/") == "/sample":
                 return self._send(200, sample(payload))
+            if self.path.rstrip("/") == "/chat":
+                result = chat(payload)
+                return self._send(200 if result.get("ok") else 400, result)
             return self._send(404, {"ok": False, "error": "পাওয়া যায়নি"})
         except NoKeyError as e:
             return self._send(503, {"ok": False, "error": str(e)})
