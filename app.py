@@ -33,13 +33,13 @@ HERE = Path(__file__).resolve().parent
 AGENTS = {a["id"]: a for a in json.loads((HERE / "agents.json").read_text())}
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 YOUTUBE_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip()
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 # Some API keys/projects cannot use every model name (404 NOT_FOUND, e.g.
 # gemini-2.5-flash-lite on Sajib's key). Try the configured model first,
 # then these fallbacks in order; remember whichever one works so later
 # agent calls in the same process skip the dead names.
-FALLBACK_MODELS = ["gemini-flash-latest", "gemini-2.0-flash",
-                   "gemini-2.5-flash"]
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-flash-latest",
+                   "gemini-2.0-flash", "gemini-2.5-flash"]
 MODELS = list(dict.fromkeys([MODEL] + FALLBACK_MODELS))
 _active_model = None
 MOCK = os.environ.get("MOCK", "") == "1"
