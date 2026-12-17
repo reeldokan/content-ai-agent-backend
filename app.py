@@ -15,6 +15,10 @@
 #                     generation (Gemini image, Pollinations fallback).
 #   POST /image-edit -> {prompt, image_base64, mime?} : AI-edit an
 #                     uploaded image with Gemini's image model.
+#   POST /code     -> {prompt} : Claude-style code generation, returns
+#                     {title, language, filename, code, explanation}.
+#   POST /tts      -> {text, voice?} : Bangla/English voice (Gemini
+#                     TTS, free Google Translate TTS fallback).
 #
 # Secrets come ONLY from environment variables:
 #   GEMINI_API_KEY   (free tier from Google AI Studio) — required for AI
@@ -74,7 +78,7 @@ class NoKeyError(Exception):
     """Raised when GEMINI_API_KEY is missing; message is shown to Sajib."""
 
 
-def gemini(system_prompt: str, user_text: str) -> str:
+def gemini(system_prompt: str, user_text: str, max_tokens: int = 2048) -> str:
     """One Gemini call with model fallbacks. Returns plain text reply.
 
     Model names differ per key/project age: older names 404 on new keys
@@ -93,7 +97,7 @@ def gemini(system_prompt: str, user_text: str) -> str:
     body = json.dumps({
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"parts": [{"text": user_text}]}],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": max_tokens},
     }).encode()
     global _active_model
     candidates = ([_active_model] if _active_model else []) + \
@@ -464,8 +468,10 @@ def chat(payload: dict) -> dict:
         "তুমি Sajib AI, সজীবের নিজের AI সহকারী। ব্যবহারকারী যে ভাষায় "
         "লিখবে সেই ভাষায় উত্তর দাও (বাংলা লিখলে বাংলা অক্ষরে)। সহজ, "
         "বন্ধুসুলভ, কাজের উত্তর দাও; অযথা লম্বা করো না। গুরুত্বপূর্ণ: "
-        "এই অ্যাপ ছবি, থাম্বনেইল বানাতে ও আপলোড করা ছবি এডিট করতে "
-        "পারে — কখনো বলবে না যে তুমি ছবি আঁকতে/বানাতে পারো না বা "
+        "এই অ্যাপ কোড লিখতে (HTML প্রিভিউসহ), ছবি ও থাম্বনেইল "
+        "বানাতে, আপলোড করা ছবি এডিট করতে, GIF অ্যানিমেশন আর "
+        "ভয়েস/মিউজিক বানাতে পারে — কখনো বলবে না যে তুমি এসব "
+        "পারো না বা "
         "অন্য অ্যাপে যেতে হবে। ছবির অনুরোধ এলে শুধু বলো ছবিটা "
         "বানিয়ে দিচ্ছি।",
         prompt)
@@ -653,6 +659,150 @@ def edit_image(payload: dict) -> dict:
                      + str(model_or_err)[:200]}
 
 
+def code_gen(payload: dict) -> dict:
+    """Claude-style code generation for Sajib AI.
+
+    App/website/game/tool requests become ONE self-contained HTML file
+    (inline CSS+JS, no external files) so the phone app can preview it
+    instantly in a WebView. A named language (Flutter, Python, ...)
+    is honoured as-is. Returns title/language/filename/code plus a
+    short Bangla explanation of how to use it.
+    """
+    prompt = (payload.get("prompt") or payload.get("message") or "").strip()
+    if not prompt:
+        return {"ok": False, "error": "কী কোড বানাব লিখুন"}
+    raw = gemini(
+        "You are the coding engine of Sajib AI, like Claude. The user "
+        "writes Bangla or Roman Bangla. Reply with JSON ONLY, no "
+        "markdown fence: {\"title\": \"...\", \"language\": \"html\", "
+        "\"filename\": \"app.html\", \"code\": \"...\", "
+        "\"explanation\": \"...\"}. Rules: if the user asks for an "
+        "app, website, game, calculator, tool or page and names no "
+        "language, write ONE complete self-contained HTML file with "
+        "inline CSS and JavaScript (no external links, works offline, "
+        "mobile-first, beautiful modern design, Bangla UI text when "
+        "the request is Bangla). If a language is named (Flutter/Dart, "
+        "Python, JavaScript, PHP...), write clean complete runnable "
+        "code in that language with English comments. Code must be "
+        "complete, never truncated, no placeholders. explanation: "
+        "2-4 short Bangla sentences: what it does and how to use it.",
+        prompt[:3000], max_tokens=8192)
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if m:
+        try:
+            data = json.loads(m.group(0))
+            code = str(data.get("code") or "").strip()
+            if code:
+                lang = str(data.get("language") or "html").strip().lower()
+                ext = {"html": "html", "dart": "dart", "flutter": "dart",
+                       "python": "py", "javascript": "js", "js": "js",
+                       "php": "php", "css": "css"}.get(lang, "txt")
+                return {"ok": True,
+                        "title": str(data.get("title") or "Sajib AI Code")[:80],
+                        "language": lang,
+                        "filename": str(data.get("filename")
+                                        or f"sajib-ai-code.{ext}")[:60],
+                        "code": code,
+                        "explanation": str(data.get("explanation") or "")[:600]}
+        except Exception:
+            pass
+    # Fallback: the model answered with a fenced block instead of JSON.
+    fence = re.search(r"```(\w*)\n(.*?)```", raw, re.DOTALL)
+    if fence:
+        lang = (fence.group(1) or "html").lower()
+        return {"ok": True, "title": "Sajib AI Code", "language": lang,
+                "filename": "sajib-ai-code." +
+                {"html": "html", "dart": "dart", "python": "py"}.get(lang, "txt"),
+                "code": fence.group(2).strip(), "explanation": ""}
+    return {"ok": False, "error": "কোড বানানো যায়নি, আবার চেষ্টা করুন।"}
+
+
+def _wav_wrap(pcm: bytes, rate: int = 24000) -> bytes:
+    """Wrap raw s16le mono PCM (Gemini TTS output) in a WAV header."""
+    import struct
+    return (b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) +
+            b"data" + struct.pack("<I", len(pcm)) + pcm)
+
+
+def tts(payload: dict) -> dict:
+    """Voice generation: Gemini TTS first, free Translate TTS fallback.
+
+    Returns base64 audio (WAV from Gemini, MP3 from the fallback) so
+    the app can play and share it. Bangla text uses a Bangla voice.
+    """
+    import base64 as _b64
+    text = (payload.get("text") or payload.get("prompt") or "").strip()
+    if not text:
+        return {"ok": False, "error": "কী বলব লিখুন"}
+    text = text[:1200]
+    voice = (payload.get("voice") or "Kore").strip()
+    if voice not in ("Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda"):
+        voice = "Kore"
+    errors = []
+    if GEMINI_KEY and not MOCK:
+        for model in ("gemini-2.5-flash-preview-tts",
+                      "gemini-2.5-pro-preview-tts"):
+            body = json.dumps({
+                "contents": [{"parts": [{"text":
+                    "Read aloud naturally, warm and clear: " + text}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig":
+                                     {"voiceName": voice}}}},
+            }).encode()
+            req = urllib.request.Request(
+                "https://generativelanguage.googleapis.com/v1beta/"
+                f"models/{model}:generateContent", data=body, headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": GEMINI_KEY})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = json.loads(resp.read())
+                for part in data["candidates"][0]["content"]["parts"]:
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if inline and inline.get("data"):
+                        pcm = _b64.b64decode(inline["data"])
+                        return {"ok": True,
+                                "audio_base64":
+                                    _b64.b64encode(_wav_wrap(pcm)).decode(),
+                                "mime": "audio/wav", "ext": "wav",
+                                "model": model}
+                errors.append(f"{model}: no audio part")
+            except Exception as e:
+                errors.append(f"{model}: {e}")
+    # Free no-key fallback: Google Translate TTS, chunked at sentence
+    # boundaries (its per-request limit is about 200 characters).
+    lang = "bn" if re.search(r"[\u0980-\u09FF]", text) else "en"
+    chunks, cur = [], ""
+    for piece in re.split(r"(?<=[।.!?])\s+", text):
+        while len(piece) > 180:
+            chunks.append(piece[:180]); piece = piece[180:]
+        if len(cur) + len(piece) > 180:
+            chunks.append(cur); cur = piece
+        else:
+            cur = (cur + " " + piece).strip()
+    if cur:
+        chunks.append(cur)
+    audio = b""
+    for chunk in chunks[:10]:
+        url = ("https://translate.google.com/translate_tts?ie=UTF-8"
+               f"&tl={lang}&client=tw-ob&q=" + urllib.parse.quote(chunk))
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "Mozilla/5.0 SajibAI/2.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                audio += resp.read()
+        except Exception as e:
+            errors.append(f"gtts: {e}")
+            break
+    if len(audio) > 2000:
+        return {"ok": True, "audio_base64": _b64.b64encode(audio).decode(),
+                "mime": "audio/mpeg", "ext": "mp3", "model": "gtts-free"}
+    return {"ok": False, "error": "ভয়েস বানানো যায়নি, আবার চেষ্টা করুন। "
+            + " | ".join(errors)[:250]}
+
+
 # ---------------------------------------------------------------------------
 # HTTP server (stdlib only)
 # ---------------------------------------------------------------------------
@@ -730,6 +880,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200 if result.get("ok") else 502, result)
             if self.path.rstrip("/") in ("/image-edit", "/edit-image"):
                 result = edit_image(payload)
+                return self._send(200 if result.get("ok") else 502, result)
+            if self.path.rstrip("/") == "/code":
+                result = code_gen(payload)
+                return self._send(200 if result.get("ok") else 502, result)
+            if self.path.rstrip("/") in ("/tts", "/voice"):
+                result = tts(payload)
                 return self._send(200 if result.get("ok") else 502, result)
             if self.path.rstrip("/") == "/chat":
                 result = chat(payload)
