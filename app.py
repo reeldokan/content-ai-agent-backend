@@ -492,10 +492,36 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"ok": False, "error": "পাওয়া যায়নি"})
 
+    def _read_body(self) -> bytes:
+        """Read the request body, decoding chunked transfer encoding.
+
+        Dart's HttpClient (Sajib AI app) sends chunked bodies when no
+        Content-Length is set; BaseHTTPRequestHandler does not decode
+        them, so the payload arrived empty and every /chat call failed
+        with "বার্তা লিখুন". Decode the chunks manually.
+        """
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            chunks = []
+            while True:
+                size_line = self.rfile.readline(65536).strip()
+                try:
+                    size = int(size_line.split(b";")[0], 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    # Consume any trailer lines up to the blank line.
+                    while self.rfile.readline(65536) not in (b"\r\n", b"\n", b""):
+                        pass
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.readline(65536)  # CRLF after each chunk
+            return b"".join(chunks)
+        length = int(self.headers.get("Content-Length", 0))
+        return self.rfile.read(length)
+
     def do_POST(self):
         try:
-            length = int(self.headers.get("Content-Length", 0))
-            payload = json.loads(self.rfile.read(length) or b"{}")
+            payload = json.loads(self._read_body() or b"{}")
         except Exception:
             return self._send(400, {"ok": False, "error": "ভুল ডেটা পাঠানো হয়েছে"})
         try:
