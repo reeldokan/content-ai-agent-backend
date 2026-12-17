@@ -11,8 +11,10 @@
 #   POST /sample   -> {analysis_report?, topic?} : Sample Man team builds
 #                     topic/script/title/tags/description/thumbnail prompt.
 #   POST /chat     -> {message, history?} : Sajib AI online chat (Gemini).
-#   POST /image    -> {prompt} : Sajib AI image generation (free Gemini
-#                     image model, Pollinations free fallback).
+#   POST /image    -> {prompt, mode?} : Sajib AI image / thumbnail
+#                     generation (Gemini image, Pollinations fallback).
+#   POST /image-edit -> {prompt, image_base64, mime?} : AI-edit an
+#                     uploaded image with Gemini's image model.
 #
 # Secrets come ONLY from environment variables:
 #   GEMINI_API_KEY   (free tier from Google AI Studio) — required for AI
@@ -461,76 +463,195 @@ def chat(payload: dict) -> dict:
     reply = gemini(
         "তুমি Sajib AI, সজীবের নিজের AI সহকারী। ব্যবহারকারী যে ভাষায় "
         "লিখবে সেই ভাষায় উত্তর দাও (বাংলা লিখলে বাংলা অক্ষরে)। সহজ, "
-        "বন্ধুসুলভ, কাজের উত্তর দাও; অযথা লম্বা করো না।",
+        "বন্ধুসুলভ, কাজের উত্তর দাও; অযথা লম্বা করো না। গুরুত্বপূর্ণ: "
+        "এই অ্যাপ ছবি, থাম্বনেইল বানাতে ও আপলোড করা ছবি এডিট করতে "
+        "পারে — কখনো বলবে না যে তুমি ছবি আঁকতে/বানাতে পারো না বা "
+        "অন্য অ্যাপে যেতে হবে। ছবির অনুরোধ এলে শুধু বলো ছবিটা "
+        "বানিয়ে দিচ্ছি।",
         prompt)
     return {"ok": True, "reply": reply}
 
 
+IMAGE_MODELS = ("gemini-2.5-flash-image",
+                "gemini-3.1-flash-image-preview",
+                "gemini-2.0-flash-preview-image-generation")
+
+
+def _gemini_image(parts: list) -> tuple:
+    """Call Gemini image models with text (+ optional inline image) parts.
+
+    Returns (base64, mime, model) or (None, None, error-summary). This is
+    the one shared path for generation, thumbnails and uploaded-image
+    editing, so every visual feature behaves the same way.
+    """
+    errors = []
+    if not GEMINI_KEY or MOCK:
+        return None, None, "no gemini key"
+    for model in IMAGE_MODELS:
+        body = json.dumps({
+            "contents": [{"parts": parts}],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+        }).encode()
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/"
+            f"models/{model}:generateContent", data=body, headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": GEMINI_KEY})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read())
+            for part in data["candidates"][0]["content"]["parts"]:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    return (inline["data"],
+                            inline.get("mimeType", "image/png"), model)
+            errors.append(f"{model}: no image part")
+        except Exception as e:  # try the next model name
+            errors.append(f"{model}: {e}")
+    return None, None, " | ".join(errors)[:300]
+
+
+def _visual_plan(prompt: str, mode: str) -> tuple:
+    """Turn any-language request into (English image prompt, overlay text).
+
+    For thumbnails the overlay text is a separate 2-4 word Bangla
+    curiosity phrase: AI image models mangle Bangla letters, so the base
+    image is generated text-free and the phone app draws the Bangla text
+    itself with correct shaping.
+    """
+    quoted = re.search(r"[\"“'‘]([^\"”'’]{2,60})[\"”'’]", prompt)
+    overlay = quoted.group(1).strip() if quoted else ""
+    labelled = re.search(
+        r"(?:লেখা|টেক্সট|text|title|শিরোনাম)\s*[:：-]\s*(.+)$",
+        prompt, re.IGNORECASE)
+    if labelled:
+        overlay = labelled.group(1).strip().strip("\"'“”")[:60]
+    try:
+        raw = gemini(
+            "You plan images for a creator app. Reply with JSON only: "
+            '{"prompt_en": "...", "overlay_text": "..."}. prompt_en is '
+            "one detailed English image-generation prompt: cinematic, "
+            "colourful, dramatic light, one huge clear subject, high "
+            "contrast, professional, absolutely no text, no letters, no "
+            "watermark, no logo in the image. For a YouTube thumbnail, "
+            "compose for a wide 16:9 frame, subject large on one side, "
+            "clean darker space on the other side for big text. "
+            "overlay_text: only for thumbnails/posters — the exact text "
+            "the user asked to write, or if none was given invent a "
+            "2-4 word Bangla curiosity/shock phrase (Bangla script, not "
+            "repeating a title). For plain images overlay_text is \"\".",
+            f"mode={mode}\nrequest: {prompt[:1000]}")
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        plan = json.loads(m.group(0)) if m else {}
+        en = str(plan.get("prompt_en") or "").strip()
+        if not overlay:
+            overlay = str(plan.get("overlay_text") or "").strip()[:60]
+        if en:
+            return en, overlay
+    except Exception:
+        pass
+    return prompt, overlay
+
+
 def image(payload: dict) -> dict:
-    """Generate one image for Sajib AI. Returns base64 PNG/JPEG.
+    """Generate one image or thumbnail. Returns base64 + overlay text.
 
     Primary: Gemini image model on the existing free-tier key.
-    Fallback: Pollinations free image API (no key). Bangla prompts are
-    first turned into a detailed English image prompt by Gemini text.
+    Fallback: Pollinations free image API (no key). Thumbnails are
+    1280x720 (1080x1920 for Shorts/Reels), plain images 1024x1024.
     """
+    if payload.get("image_base64"):
+        return edit_image(payload)
     prompt = (payload.get("prompt") or "").strip()
     if not prompt:
         return {"ok": False, "error": "কী ছবি বানাব লিখুন"}
-    try:
-        en = gemini("Turn the user's request (any language) into one "
-                    "detailed English image-generation prompt. Cinematic, "
-                    "colourful, high quality, no text/watermark unless "
-                    "asked. Reply with the prompt only.", prompt[:1000])
-    except Exception:
-        en = prompt
-    errors = []
-    if GEMINI_KEY and not MOCK:
-        for model in ("gemini-2.5-flash-image",
-                      "gemini-3.1-flash-image-preview",
-                      "gemini-2.0-flash-preview-image-generation"):
-            body = json.dumps({
-                "contents": [{"parts": [{"text": en}]}],
-                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
-            }).encode()
-            req = urllib.request.Request(
-                "https://generativelanguage.googleapis.com/v1beta/"
-                f"models/{model}:generateContent", data=body, headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": GEMINI_KEY})
-            try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    data = json.loads(resp.read())
-                for part in data["candidates"][0]["content"]["parts"]:
-                    inline = part.get("inlineData") or part.get("inline_data")
-                    if inline and inline.get("data"):
-                        return {"ok": True, "image_base64": inline["data"],
-                                "mime": inline.get("mimeType", "image/png"),
-                                "prompt_en": en, "model": model}
-                errors.append(f"{model}: no image part")
-            except Exception as e:
-                errors.append(f"{model}: {e}")
-    # Free no-key fallback.
+    mode = (payload.get("mode") or "image").strip().lower()
+    low = prompt.lower()
+    if mode not in ("image", "thumbnail", "poster"):
+        mode = "image"
+    if any(w in low for w in ("thumbnail", "থাম্বনেইল", "thummeil",
+                              "thumbnel")):
+        mode = "thumbnail"
+    vertical = any(w in low for w in ("shorts", "reels", "শর্টস",
+                                      "রিলস", "9:16", "vertical"))
+    if mode in ("thumbnail", "poster"):
+        width, height = (1080, 1920) if vertical else (1280, 720)
+    else:
+        width, height = (1080, 1920) if vertical else (1024, 1024)
+    en, overlay = _visual_plan(prompt, mode)
+    b64, mime, model_or_err = _gemini_image([{"text": en}])
+    if b64:
+        return {"ok": True, "image_base64": b64, "mime": mime,
+                "prompt_en": en, "model": model_or_err, "mode": mode,
+                "overlay_text": overlay, "width": width, "height": height}
+    errors = [model_or_err]
+    # Free no-key fallback, at the exact size the feature needs.
     import base64 as _b64
     url = ("https://image.pollinations.ai/prompt/"
            + urllib.parse.quote(en[:500])
-           + "?width=1024&height=1024&nologo=true&seed="
+           + f"?width={width}&height={height}&nologo=true&seed="
            + str(int(time.time()) % 100000))
     for attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "SajibAI/1.1"})
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "SajibAI/1.2"})
             with urllib.request.urlopen(req, timeout=120) as resp:
                 raw = resp.read()
             if len(raw) > 5000:
                 return {"ok": True,
                         "image_base64": _b64.b64encode(raw).decode(),
                         "mime": "image/jpeg", "prompt_en": en,
-                        "model": "pollinations-free"}
+                        "model": "pollinations-free", "mode": mode,
+                        "overlay_text": overlay,
+                        "width": width, "height": height}
             errors.append("pollinations: tiny response")
         except Exception as e:
             errors.append(f"pollinations: {e}")
             time.sleep(8)
     return {"ok": False, "error": "ছবি বানানো যায়নি, আবার চেষ্টা করুন। "
             + " | ".join(errors)[:300]}
+
+
+def edit_image(payload: dict) -> dict:
+    """AI-edit an uploaded image: background, style, objects, enhance.
+
+    The phone sends the photo as base64; Gemini's image model returns
+    the edited picture. Identity, face and composition are preserved
+    unless the user explicitly asks to change them.
+    """
+    prompt = (payload.get("prompt") or "").strip() or \
+        "Enhance this image professionally: sharper, richer colour, " \
+        "better light, clean background."
+    b64_in = (payload.get("image_base64") or "").strip()
+    mime_in = (payload.get("mime") or "image/jpeg").strip()
+    if not b64_in:
+        return {"ok": False, "error": "আগে একটা ছবি দিন, তারপর এডিট বলুন।"}
+    if len(b64_in) > 12_000_000:  # ~9 MB photo ceiling
+        return {"ok": False,
+                "error": "ছবিটা অনেক বড়। ছোট ছবি দিয়ে আবার চেষ্টা করুন।"}
+    try:
+        instruction = gemini(
+            "Turn the user's image-edit request (any language) into one "
+            "clear English editing instruction for an image model. "
+            "Preserve the person's face, identity and the composition "
+            "unless the user asks to change them. Professional, "
+            "photorealistic result, no watermark, no added text unless "
+            "asked. Reply with the instruction only.",
+            prompt[:1000])
+    except Exception:
+        instruction = prompt
+    b64, mime, model_or_err = _gemini_image([
+        {"text": instruction},
+        {"inlineData": {"mimeType": mime_in, "data": b64_in}},
+    ])
+    if b64:
+        return {"ok": True, "image_base64": b64, "mime": mime,
+                "prompt_en": instruction, "model": model_or_err,
+                "mode": "edit", "overlay_text": ""}
+    return {"ok": False,
+            "error": "এই ছবিটা এডিট করা যায়নি, আবার চেষ্টা করুন। "
+                     + str(model_or_err)[:200]}
+
 
 # ---------------------------------------------------------------------------
 # HTTP server (stdlib only)
@@ -606,6 +727,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, sample(payload))
             if self.path.rstrip("/") == "/image":
                 result = image(payload)
+                return self._send(200 if result.get("ok") else 502, result)
+            if self.path.rstrip("/") in ("/image-edit", "/edit-image"):
+                result = edit_image(payload)
                 return self._send(200 if result.get("ok") else 502, result)
             if self.path.rstrip("/") == "/chat":
                 result = chat(payload)
