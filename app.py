@@ -94,13 +94,18 @@ def gemini(system_prompt: str, user_text: str) -> str:
             "x-goog-api-key": GEMINI_KEY,
         })
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 data = json.loads(resp.read())
         except urllib.error.HTTPError as e:
-            if e.code == 404:  # model not available to this key: fall back
+            # 404 = model unavailable to this key; 429/5xx = that model is
+            # rate-limited/overloaded. Either way try the next model.
+            if e.code in (404, 429, 500, 502, 503):
                 last_error = e
                 continue
             raise
+        except (TimeoutError, urllib.error.URLError) as e:
+            last_error = e
+            continue
         _active_model = model
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts).strip()
@@ -222,10 +227,21 @@ def _fetch_via_rss(url: str) -> dict:
     try:
         return _rss(url)
     except Exception:
+        pass
+    try:
         data = _fetch_via_page(url)
         if data["videos"]:
             return data
-        raise
+    except Exception:
+        pass
+    # YouTube sometimes 503s datacenter IPs, and a brand-new channel may
+    # have no videos yet. Never fail the whole analysis for that: agents
+    # can still work from the channel URL/handle alone.
+    handle = re.search(r"youtube\.com/@([\w.-]+)", url)
+    return {"source": "url-only-fallback",
+            "channel": {"title": handle.group(1) if handle else "",
+                        "url": url},
+            "videos": []}
 
 
 def _rss(url: str) -> dict:
