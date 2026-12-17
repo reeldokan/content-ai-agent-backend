@@ -740,6 +740,27 @@ def tts(payload: dict) -> dict:
     if voice not in ("Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda"):
         voice = "Kore"
     errors = []
+    # Fast free voice FIRST: Gemini TTS returns a huge WAV whose
+    # base64 JSON was truncated in transit (IncompleteRead in the
+    # app, so audio never arrived). Translate TTS MP3 is ~10x
+    # smaller and arrives reliably; Gemini stays as fallback.
+    _lang = "bn" if re.search(r"[\u0980-\u09FF]", text) else "en"
+    if len(text) <= 190:
+        try:
+            _url = ("https://translate.google.com/translate_tts?ie=UTF-8"
+                    f"&tl={_lang}&client=tw-ob&q=" +
+                    urllib.parse.quote(text))
+            _req = urllib.request.Request(
+                _url, headers={"User-Agent": "Mozilla/5.0 SajibAI/2.3"})
+            with urllib.request.urlopen(_req, timeout=25) as _resp:
+                _audio = _resp.read()
+            if len(_audio) > 2000:
+                return {"ok": True,
+                        "audio_base64": _b64.b64encode(_audio).decode(),
+                        "mime": "audio/mpeg", "ext": "mp3",
+                        "model": "gtts-fast"}
+        except Exception as e:
+            errors.append(f"gtts-fast: {e}")
     if GEMINI_KEY and not MOCK:
         # One fast model only: trying two slow TTS models in series
         # blew past the app timeout, so audio never arrived.
@@ -818,7 +839,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
-        self.wfile.write(body)
+        for _i in range(0, len(body), 16384):
+            self.wfile.write(body[_i:_i + 16384])
+            self.wfile.flush()
 
     def do_OPTIONS(self):
         self._send(200, {"ok": True})
