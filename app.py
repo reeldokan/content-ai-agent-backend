@@ -14,7 +14,7 @@
 # Secrets come ONLY from environment variables:
 #   GEMINI_API_KEY   (free tier from Google AI Studio) — required for AI
 #   YOUTUBE_API_KEY  (free quota) — optional; RSS/yt-dlp fallback is used
-#   GEMINI_MODEL     optional, default gemini-2.5-flash-lite (free tier)
+#   GEMINI_MODEL     optional, default gemini-flash-latest, with 404 fallbacks
 #   MOCK=1           canned replies for testing without any key
 #   PORT             set by the host
 
@@ -22,6 +22,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -32,7 +33,15 @@ HERE = Path(__file__).resolve().parent
 AGENTS = {a["id"]: a for a in json.loads((HERE / "agents.json").read_text())}
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 YOUTUBE_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip()
+# Some API keys/projects cannot use every model name (404 NOT_FOUND, e.g.
+# gemini-2.5-flash-lite on Sajib's key). Try the configured model first,
+# then these fallbacks in order; remember whichever one works so later
+# agent calls in the same process skip the dead names.
+FALLBACK_MODELS = ["gemini-flash-latest", "gemini-2.0-flash",
+                   "gemini-2.5-flash"]
+MODELS = list(dict.fromkeys([MODEL] + FALLBACK_MODELS))
+_active_model = None
 MOCK = os.environ.get("MOCK", "") == "1"
 
 ANALYSIS_TEAM = [
@@ -66,23 +75,38 @@ def gemini(system_prompt: str, user_text: str) -> str:
             "সার্ভারে GEMINI_API_KEY বসানো হয়নি। Google AI Studio থেকে ফ্রি "
             "চাবি নিয়ে সার্ভারের Environment-এ GEMINI_API_KEY বসান।"
         )
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{MODEL}:generateContent"
-    )
     body = json.dumps({
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"parts": [{"text": user_text}]}],
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
     }).encode()
-    req = urllib.request.Request(url, data=body, headers={
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_KEY,
-    })
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read())
-    parts = data["candidates"][0]["content"]["parts"]
-    return "".join(p.get("text", "") for p in parts).strip()
+    global _active_model
+    candidates = ([_active_model] if _active_model else []) + \
+        [m for m in MODELS if m != _active_model]
+    last_error = None
+    for model in candidates:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+        req = urllib.request.Request(url, data=body, headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_KEY,
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            if e.code == 404:  # model not available to this key: fall back
+                last_error = e
+                continue
+            raise
+        _active_model = model
+        parts = data["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts).strip()
+    raise RuntimeError(
+        "কোনো Gemini মডেলই এই চাবিতে চলল না (404): "
+        + ", ".join(candidates)) from last_error
 
 
 def run_agent(agent_id: str, task: str) -> str:
@@ -361,7 +385,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") in ("", "/health"):
             self._send(200, {
                 "ok": True, "service": "content-agent-backend",
-                "model": MODEL, "mock": MOCK,
+                "model": MODEL, "fallback_models": MODELS,
+                "active_model": _active_model, "mock": MOCK,
                 "gemini_key_set": bool(GEMINI_KEY),
                 "youtube_key_set": bool(YOUTUBE_KEY),
                 "agents": len(AGENTS),
