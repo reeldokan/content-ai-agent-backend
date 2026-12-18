@@ -78,7 +78,8 @@ class NoKeyError(Exception):
     """Raised when GEMINI_API_KEY is missing; message is shown to Sajib."""
 
 
-def gemini(system_prompt: str, user_text: str, max_tokens: int = 2048) -> str:
+def gemini(system_prompt: str, user_text: str, max_tokens: int = 2048,
+           timeout: int = 60, rounds: int = 3) -> str:
     """One Gemini call with model fallbacks. Returns plain text reply.
 
     Model names differ per key/project age: older names 404 on new keys
@@ -103,7 +104,7 @@ def gemini(system_prompt: str, user_text: str, max_tokens: int = 2048) -> str:
     candidates = ([_active_model] if _active_model else []) + \
         [m for m in MODELS if m != _active_model]
     errors = []
-    for round_no in range(3):
+    for round_no in range(rounds):
         for model in candidates:
             url = ("https://generativelanguage.googleapis.com/v1beta/"
                    f"models/{model}:generateContent")
@@ -112,7 +113,7 @@ def gemini(system_prompt: str, user_text: str, max_tokens: int = 2048) -> str:
                 "x-goog-api-key": GEMINI_KEY,
             })
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = json.loads(resp.read())
             except urllib.error.HTTPError as e:
                 if e.code in (400, 403, 404, 429, 500, 502, 503):
@@ -127,8 +128,8 @@ def gemini(system_prompt: str, user_text: str, max_tokens: int = 2048) -> str:
             _active_model = model
             parts = data["candidates"][0]["content"]["parts"]
             return "".join(p.get("text", "") for p in parts).strip()
-        if round_no < 2:
-            time.sleep(5 * (round_no + 1))
+        if round_no < rounds - 1:
+            time.sleep(2 * (round_no + 1))
     raise RuntimeError(
         "কোনো Gemini মডেলই চলল না — " + " | ".join(errors))
 
@@ -457,14 +458,16 @@ def chat(payload: dict) -> dict:
         return {"ok": False, "error": "বার্তা লিখুন"}
     history = payload.get("history") or []
     lines = []
-    for turn in history[-12:]:
+    for turn in history[-6:]:
         if isinstance(turn, dict) and turn.get("text"):
             who = "সজীব" if turn.get("role") == "user" else "Sajib AI"
-            lines.append(f"{who}: {str(turn['text'])[:2000]}")
+            lines.append(f"{who}: {str(turn['text'])[:600]}")
     context = "\n".join(lines)
     prompt = (f"আগের কথোপকথন:\n{context}\n\n" if context else "") + \
-        f"সজীবের নতুন বার্তা: {message[:4000]}"
+        f"সজীবের নতুন বার্তা: {message[:3000]}"
+    extra_system = str(payload.get("system") or "")[:1500]
     reply = gemini(
+        (extra_system + "\n" if extra_system else "") +
         "তুমি Sajib AI, সজীবের নিজের AI সহকারী। ব্যবহারকারী যে ভাষায় "
         "লিখবে সেই ভাষায় উত্তর দাও (বাংলা লিখলে বাংলা অক্ষরে)। সহজ, "
         "বন্ধুসুলভ, কাজের উত্তর দাও; অযথা লম্বা করো না। গুরুত্বপূর্ণ: "
@@ -474,7 +477,7 @@ def chat(payload: dict) -> dict:
         "পারো না বা "
         "অন্য অ্যাপে যেতে হবে। ছবির অনুরোধ এলে শুধু বলো ছবিটা "
         "বানিয়ে দিচ্ছি।",
-        prompt)
+        prompt, max_tokens=900, timeout=25, rounds=2)
     return {"ok": True, "reply": reply}
 
 
