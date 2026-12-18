@@ -828,6 +828,164 @@ def tts(payload: dict) -> dict:
             + " | ".join(errors)[:250]}
 
 
+
+# ---------------------------------------------------------------------------
+# Public Skills/Projects store (v3.2.0): users may publish a skill or
+# project as Public so other Sajib AI users can search and import it.
+# Default is Private (nothing leaves the phone). Storage is a free
+# persistent KV document (kvdb.io bucket, overridable by env); the
+# backend sanitizes every item on write AND on read, caps sizes,
+# strips anything that looks like a secret, and only an owner key
+# (returned once at publish, stored as a hash) can unpublish.
+# ---------------------------------------------------------------------------
+import hashlib
+import secrets as _secrets
+import urllib.parse
+
+PUBLIC_KV_BUCKET = os.environ.get(
+    "PUBLIC_KV_BUCKET", "VmYW43wHP71EPU75B6eUAG").strip()
+PUBLIC_KV_KEY = "sajib-ai-public-v1"
+_SECRET_RE = re.compile(
+    r"(api[_-]?key|password|passwd|secret|token|bearer|AIza[0-9A-Za-z_-]{10,}|"
+    r"sk-[0-9A-Za-z]{10,}|ghp_[0-9A-Za-z]{10,})", re.I)
+
+
+_public_cache: list = []
+
+
+def _public_load() -> list:
+    """Read + sanitize the public items document (retry + cache:
+    the free KV read is occasionally flaky, never lose the list)."""
+    global _public_cache
+    for _try in range(3):
+        try:
+            url = f"https://kvdb.io/{PUBLIC_KV_BUCKET}/{PUBLIC_KV_KEY}"
+            with urllib.request.urlopen(url, timeout=15) as resp:
+                data = json.loads(resp.read() or b"{}")
+            items = data.get("items") if isinstance(data, dict) else []
+            clean = []
+            for it in items or []:
+                v = _public_sanitize(it, keep_meta=True)
+                if v:
+                    clean.append(v)
+            if clean or not _public_cache:
+                _public_cache = clean[:500]
+                return _public_cache
+        except Exception:
+            pass
+        time.sleep(0.6)
+    return _public_cache
+
+
+def _public_save(items: list) -> bool:
+    global _public_cache
+    for _try in range(3):
+        try:
+            body = json.dumps({"items": items[:500]},
+                              ensure_ascii=False).encode()
+            req = urllib.request.Request(
+                f"https://kvdb.io/{PUBLIC_KV_BUCKET}/{PUBLIC_KV_KEY}",
+                data=body, method="PUT",
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status == 200:
+                    _public_cache = items[:500]
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.6)
+    return False
+
+
+def _public_sanitize(it, keep_meta: bool = False):
+    """Validate one public item; None when unusable or secret-like."""
+    if not isinstance(it, dict):
+        return None
+    typ = str(it.get("type") or "").strip()
+    if typ not in ("skill", "project"):
+        return None
+    name = str(it.get("name") or "").strip()[:80]
+    instructions = str(it.get("instructions") or "").strip()[:4000]
+    if len(name) < 2 or len(instructions) < 5:
+        return None
+    description = str(it.get("description") or "").strip()[:300]
+    author = str(it.get("author") or "Sajib AI user").strip()[:40]
+    notes = [str(n).strip()[:1000] for n in (it.get("notes") or [])
+             if str(n).strip()][:10]
+    blob = name + description + instructions + " ".join(notes)
+    if _SECRET_RE.search(blob):
+        return None  # never publish anything secret-looking
+    out = {"type": typ, "name": name, "description": description,
+           "instructions": instructions, "notes": notes,
+           "author": author}
+    if keep_meta:
+        out["id"] = str(it.get("id") or "")[:40]
+        out["owner_hash"] = str(it.get("owner_hash") or "")[:80]
+        out["created"] = str(it.get("created") or "")[:40]
+        if not out["id"]:
+            return None
+    return out
+
+
+def _public_view(it: dict) -> dict:
+    """Public-facing item (owner hash never leaves the server)."""
+    return {k: it.get(k, "") for k in
+            ("id", "type", "name", "description", "instructions",
+             "notes", "author", "created")}
+
+
+def public_list(payload: dict) -> dict:
+    typ = str(payload.get("type") or "").strip()
+    q = str(payload.get("q") or "").strip().lower()
+    items = _public_load()
+    if typ in ("skill", "project"):
+        items = [i for i in items if i["type"] == typ]
+    if q:
+        items = [i for i in items if q in (
+            i["name"] + " " + i["description"] + " " +
+            i["instructions"] + " " + i["author"]).lower()]
+    return {"ok": True, "items": [_public_view(i) for i in items[:100]]}
+
+
+def public_publish(payload: dict) -> dict:
+    item = _public_sanitize(payload)
+    if not item:
+        return {"ok": False,
+                "error": "নাম/নির্দেশনা ঠিকমতো দিন; পাসওয়ার্ড/API key জাতীয় কিছু পাবলিক করা যাবে না"}
+    items = _public_load()
+    owner_key = _secrets.token_urlsafe(18)
+    item["id"] = hashlib.sha256(
+        (item["type"] + item["name"] + item["author"] +
+         owner_key).encode()).hexdigest()[:20]
+    item["owner_hash"] = hashlib.sha256(owner_key.encode()).hexdigest()
+    item["created"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    # Re-publishing the same name by the same author replaces it.
+    items = [i for i in items if not (
+        i["type"] == item["type"] and i["name"] == item["name"]
+        and i["author"] == item["author"])]
+    items.insert(0, item)
+    if not _public_save(items):
+        return {"ok": False, "error": "পাবলিক স্টোরে সেভ হয়নি, আবার চেষ্টা করুন"}
+    return {"ok": True, "item": _public_view(item),
+            "owner_key": owner_key}
+
+
+def public_unpublish(payload: dict) -> dict:
+    item_id = str(payload.get("id") or "")
+    owner_key = str(payload.get("owner_key") or "")
+    items = _public_load()
+    target = next((i for i in items if i["id"] == item_id), None)
+    if not target:
+        return {"ok": True, "removed": False}
+    if hashlib.sha256(owner_key.encode()).hexdigest() != \
+            target.get("owner_hash"):
+        return {"ok": False, "error": "শুধু মালিকই পাবলিক থেকে সরাতে পারবেন"}
+    items = [i for i in items if i["id"] != item_id]
+    if not _public_save(items):
+        return {"ok": False, "error": "সরানো যায়নি, আবার চেষ্টা করুন"}
+    return {"ok": True, "removed": True}
+
+
 # ---------------------------------------------------------------------------
 # HTTP server (stdlib only)
 # ---------------------------------------------------------------------------
@@ -850,7 +1008,20 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True})
 
     def do_GET(self):
-        if self.path.rstrip("/") in ("", "/health"):
+        parsed = urllib.parse.urlparse(self.path)
+        route = parsed.path.rstrip("/")
+        query = {k: v[0] for k, v in
+                 urllib.parse.parse_qs(parsed.query).items()}
+        if route in ("/public/list", "/public/search"):
+            return self._send(200, public_list(query))
+        if route == "/public/get":
+            items = _public_load()
+            found = next((i for i in items
+                          if i["id"] == query.get("id", "")), None)
+            if not found:
+                return self._send(404, {"ok": False, "error": "পাওয়া যায়নি"})
+            return self._send(200, {"ok": True, "item": _public_view(found)})
+        if route in ("", "/health"):
             self._send(200, {
                 "ok": True, "service": "content-agent-backend",
                 "model": MODEL, "fallback_models": MODELS,
@@ -917,6 +1088,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.rstrip("/") in ("/tts", "/voice"):
                 result = tts(payload)
                 return self._send(200 if result.get("ok") else 502, result)
+            if self.path.rstrip("/") == "/public/publish":
+                result = public_publish(payload)
+                return self._send(200 if result.get("ok") else 400, result)
+            if self.path.rstrip("/") == "/public/unpublish":
+                result = public_unpublish(payload)
+                return self._send(200 if result.get("ok") else 400, result)
+            if self.path.rstrip("/") in ("/public/list", "/public/search"):
+                return self._send(200, public_list(payload))
             if self.path.rstrip("/") == "/chat":
                 result = chat(payload)
                 return self._send(200 if result.get("ok") else 400, result)
