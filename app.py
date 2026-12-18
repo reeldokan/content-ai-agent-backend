@@ -742,13 +742,18 @@ def tts(payload: dict) -> dict:
     voice = (payload.get("voice") or "Kore").strip()
     if voice not in ("Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda"):
         voice = "Kore"
+    # v3.3.0 Voice catalog: a chosen voice/style must really be
+    # used, so skip the one-voice fast path and let Gemini TTS
+    # speak in that voice/style (gtts stays as fallback).
+    style = (payload.get("style") or "").strip()[:160]
+    chosen_voice = bool(payload.get("voice") or style)
     errors = []
     # Fast free voice FIRST: Gemini TTS returns a huge WAV whose
     # base64 JSON was truncated in transit (IncompleteRead in the
     # app, so audio never arrived). Translate TTS MP3 is ~10x
     # smaller and arrives reliably; Gemini stays as fallback.
     _lang = "bn" if re.search(r"[\u0980-\u09FF]", text) else "en"
-    if len(text) <= 190:
+    if len(text) <= 190 and not chosen_voice:
         try:
             _url = ("https://translate.google.com/translate_tts?ie=UTF-8"
                     f"&tl={_lang}&client=tw-ob&q=" +
@@ -770,7 +775,7 @@ def tts(payload: dict) -> dict:
         for model in ("gemini-2.5-flash-preview-tts",):
             body = json.dumps({
                 "contents": [{"parts": [{"text":
-                    "Read aloud naturally, warm and clear: " + text}]}],
+                    "Read aloud naturally like a real human, warm and clear" + (f", in this style: {style}" if style else "") + ": " + text}]}],
                 "generationConfig": {
                     "responseModalities": ["AUDIO"],
                     "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig":
